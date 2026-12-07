@@ -2745,14 +2745,14 @@ async function cmdSessions(args: Args): Promise<void> {
  * @param body  - Notification body text (optional).
  */
 /**
- * `say` — Speak text aloud via the on-device KittenTTS engine (fire-and-forget).
+ * `say` — Speak text aloud via the on-device TTS engine (fire-and-forget).
  *
  * Sends `{ command: "say", text: "..." }`.  The server enqueues the utterance
  * on the dedicated TTS thread and returns immediately — the response arrives
  * before audio playback begins, so this command never blocks on audio duration.
  *
- * The TTS engine (kittentts-rs, ONNX + espeak-ng) must be initialised; on
- * first use it downloads a ~30 MB model from HuggingFace Hub.  Subsequent
+ * The TTS engine (Pocket TTS on RLX by default) must be initialised; on
+ * first use it downloads a ~220 MB model from HuggingFace Hub.  Subsequent
  * calls use the cached model.
  *
  * Response: `{ command: "say", ok: true, spoken: "<text>" }`.
