@@ -189,7 +189,8 @@ The CLI probes WebSocket first and silently falls back to HTTP. Informational me
 | `llm select <file>` | Set the active text model |
 | `llm chat` / `llm chat "msg"` | Interactive multi-turn chat REPL or single-shot |
 | `activity <sub>` | Activity tracking: `summary`, `score`, `files`, `sessions`, `meetings`, `terminal-commands`, `timeline` |
-| `brain <sub>` | Brain awareness: `flow`, `stuck`, `task`, `fatigue`, `report`, `optimal`, `terminal-impact`, `context-cost`, `dev-loops` |
+| `brain <sub>` | Brain awareness: `flow`, `stuck`, `task`, `fatigue`, `report`, `optimal`, `correlation`, `terminal-impact`, `context-cost`, `dev-loops` |
+| `brain file <path> [--days N]` | One file over the last N days (default 7): time and sessions, lines added/removed and undos, EEG focus and mood there beside your overall focus, per day, and AI suggestions shown/accepted |
 | `terminal` | Shell hook status — installed/health per shell + command count |
 | `terminal install [shell]` | Install tracking hook (`zsh`, `bash`, `fish`, `powershell`) |
 | `terminal uninstall [shell]` | Remove hook from shell rc file |

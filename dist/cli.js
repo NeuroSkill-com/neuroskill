@@ -233,19 +233,27 @@ const DAEMON_PORT = 18444;
 /** Cached daemon auth token. */
 let daemonToken = "";
 /**
- * Load the daemon bearer token from ~/.config/skill/daemon/auth.token.
- * Returns empty string if the file doesn't exist.
+ * Where the NeuroSkill app writes its bearer token — the app's own rules
+ * (skill-daemon-common `paths::token_path`): `SKILL_DAEMON_CONFIG_ROOT` if set,
+ * else `<config dir>/skill/daemon` (XDG_CONFIG_HOME counts on Linux only).
  */
+function daemonTokenPath() {
+    const root = process.env.SKILL_DAEMON_CONFIG_ROOT;
+    if (root)
+        return (0, path_1.join)(root, "auth.token");
+    const configDir = process.platform === "darwin"
+        ? (0, path_1.join)((0, os_1.homedir)(), "Library", "Application Support")
+        : process.platform === "win32"
+            ? process.env.APPDATA || (0, path_1.join)((0, os_1.homedir)(), "AppData", "Roaming")
+            : process.env.XDG_CONFIG_HOME || (0, path_1.join)((0, os_1.homedir)(), ".config");
+    return (0, path_1.join)(configDir, "skill", "daemon", "auth.token");
+}
+/** The app's token, or "" while it has not written one. */
 function loadDaemonToken() {
     if (daemonToken)
         return daemonToken;
     try {
-        const configDir = process.env.XDG_CONFIG_HOME
-            || (process.platform === "win32"
-                ? (0, path_1.join)(process.env.APPDATA || (0, path_1.join)((0, os_1.homedir)(), "AppData", "Roaming"))
-                : (0, path_1.join)((0, os_1.homedir)(), process.platform === "darwin" ? "Library/Application Support" : ".config"));
-        const tokenPath = (0, path_1.join)(configDir, "skill", "daemon", "auth.token");
-        daemonToken = (0, fs_1.readFileSync)(tokenPath, "utf8").trim();
+        daemonToken = (0, fs_1.readFileSync)(daemonTokenPath(), "utf8").trim();
     }
     catch {
         daemonToken = "";
@@ -801,7 +809,7 @@ function parseArgs() {
         "--start", "--end", "--a-start", "--a-end", "--b-start", "--b-end",
         "--k", "--k-text", "--k-eeg", "--k-labels", "--reach", "--ef",
         "--mode", "--profile", "--seconds", "--poll",
-        "--limit", "--offset",
+        "--limit", "--offset", "--days",
         "--context", "--at", "--voice",
         "--system", "--max-tokens", "--temperature", "--image", "--mmproj",
         "--keywords", "--scenario", "--command", "--threshold", "--recent", "--hook-text",
@@ -888,6 +896,9 @@ function parseArgs() {
         }
         else if (a === "--limit") {
             args.limit = nextInt("--limit");
+        }
+        else if (a === "--days") {
+            args.days = nextInt("--days");
         }
         else if (a === "--offset") {
             args.offset = nextInt("--offset");
@@ -1221,6 +1232,9 @@ function parseArgs() {
         else if (args.command === "brain" && !args.subAction) {
             args.subAction = a.toLowerCase();
         }
+        else if (args.command === "brain" && args.subAction === "file" && !args.text) {
+            args.text = a; // the file (kept as typed: paths are case-sensitive)
+        }
         else if (args.command === "models" && !args.subAction) {
             args.subAction = a.toLowerCase();
         }
@@ -1374,7 +1388,7 @@ ${m("hooks enable <name>", "enable a hook")}
 ${m("hooks disable <name>", "disable a hook")}
 ${m("hooks update <name> [--keywords …] [opts]", "update fields on an existing hook")}
 ${m('hooks suggest "kw1,kw2"', "suggest threshold from matching labels + recent EEG embeddings")}
-${m("hooks log [--limit <n>] [--offset <n>]", "show hook trigger audit history from hooks.sqlite")}
+${m("hooks log [--limit <n>] [--offset <n>]", "show hook trigger audit history from hooks.duckdb")}
 ${m("connect", "check connection status and guide through setup")}
 ${m("iroh info", "show iroh endpoint + auth summary")}
 ${m("iroh totp list|create|qr|revoke", "manage iroh TOTP credentials")}
@@ -2616,14 +2630,14 @@ async function cmdSessions(args) {
  * @param body  - Notification body text (optional).
  */
 /**
- * `say` — Speak text aloud via the on-device KittenTTS engine (fire-and-forget).
+ * `say` — Speak text aloud via the on-device TTS engine (fire-and-forget).
  *
  * Sends `{ command: "say", text: "..." }`.  The server enqueues the utterance
  * on the dedicated TTS thread and returns immediately — the response arrives
  * before audio playback begins, so this command never blocks on audio duration.
  *
- * The TTS engine (kittentts-rs, ONNX + espeak-ng) must be initialised; on
- * first use it downloads a ~30 MB model from HuggingFace Hub.  Subsequent
+ * The TTS engine (Pocket TTS on RLX by default) must be initialised; on
+ * first use it downloads a ~220 MB model from HuggingFace Hub.  Subsequent
  * calls use the cached model.
  *
  * Response: `{ command: "say", ok: true, spoken: "<text>" }`.
@@ -4962,11 +4976,7 @@ async function cmdHooks(args) {
  * and guides the user through TOTP setup if needed.
  */
 async function cmdConnect() {
-    const configDir = process.env.XDG_CONFIG_HOME
-        || (process.platform === "win32"
-            ? (0, path_1.join)(process.env.APPDATA || (0, path_1.join)((0, os_1.homedir)(), "AppData", "Roaming"))
-            : (0, path_1.join)((0, os_1.homedir)(), process.platform === "darwin" ? "Library/Application Support" : ".config"));
-    const tokenPath = (0, path_1.join)(configDir, "skill", "daemon", "auth.token");
+    const tokenPath = daemonTokenPath();
     // 1. Check local daemon
     const token = loadDaemonToken();
     const hasToken = !!token;
@@ -5518,7 +5528,14 @@ async function cmdBrain(args) {
         return printJson(await restPost("/brain/context-cost", { since: todayStart }));
     if (action === "dev-loops")
         return printJson(await restPost("/brain/dev-loops", { windowSecs: 3600 }));
-    printError(`unknown brain action: ${action}. Use: flow, load, load-files, recovery, optimal, fatigue, struggle, report, breaks, streak, task, stuck, interruptions, correlation, terminal-impact, context-cost, dev-loops`);
+    // One file: time, edits, EEG focus there beside your average, per day, AI use.
+    if (action === "file") {
+        if (!args.text)
+            return printError("usage: brain file <path> [--days N]");
+        const days = args.days && args.days > 0 ? args.days : 7;
+        return printJson(await restPost("/brain/file-stats", { path: (0, path_1.resolve)(process.cwd(), args.text), since: now - days * 86400 }));
+    }
+    printError(`unknown brain action: ${action}. Use: flow, load, load-files, recovery, optimal, fatigue, struggle, report, breaks, streak, task, stuck, interruptions, correlation, file <path> [--days N], terminal-impact, context-cost, dev-loops`);
 }
 // ── Terminal Integration ─────────────────────────────────────────────────────
 async function cmdTerminal(args) {
@@ -5678,6 +5695,179 @@ async function cmdVscodeInstall() {
     }
     catch (e) {
         printError(`Install failed: ${e.message ?? e}`);
+    }
+}
+// ── Browser Extension Install ────────────────────────────────────────────────
+async function cmdBrowser(args) {
+    const action = (args.subAction || "status").toLowerCase();
+    const now = Math.floor(Date.now() / 1000);
+    const weekAgo = now - 7 * 86400;
+    const db = new Date();
+    db.setHours(0, 0, 0, 0);
+    const todayStart = Math.floor(db.getTime() / 1000);
+    if (action === "install")
+        return cmdBrowserInstall();
+    // ── Analytics sub-commands ──────────────────────────────────────────
+    if (action === "status" || action === "distraction")
+        return printJson(await restPost("/brain/browser-distraction", { windowSecs: 300 }));
+    if (action === "focus")
+        return printJson(await restPost("/brain/browser-focus", { since: weekAgo, limit: 20 }));
+    if (action === "content")
+        return printJson(await restPost("/brain/browser-content", { since: todayStart }));
+    if (action === "domains")
+        return printJson(await restPost("/brain/browser-domains", { since: todayStart }));
+    if (action === "research")
+        return printJson(await restPost("/brain/browser-research", { since: todayStart }));
+    if (action === "learning")
+        return printJson(await restPost("/brain/browser-learning", { since: weekAgo }));
+    if (action === "procrastination")
+        return printJson(await restPost("/brain/browser-procrastination", { windowSecs: 600 }));
+    if (action === "deep-reading")
+        return printJson(await restPost("/brain/browser-deep-reading", { since: todayStart }));
+    if (action === "video-roi")
+        return printJson(await restPost("/brain/browser-video-roi", { since: todayStart }));
+    if (action === "email")
+        return printJson(await restPost("/brain/browser-email-impact", { since: todayStart }));
+    if (action === "tab-load")
+        return printJson(await restPost("/brain/browser-tab-load", { since: weekAgo }));
+    if (action === "weekday")
+        return printJson(await restPost("/brain/browser-weekday", { since: weekAgo }));
+    if (action === "night-owl")
+        return printJson(await restPost("/brain/browser-night-owl", { since: weekAgo }));
+    if (action === "copypaste")
+        return printJson(await restPost("/brain/browser-copypaste", { since: todayStart }));
+    if (action === "post-meeting")
+        return printJson(await restPost("/brain/browser-post-meeting", { since: todayStart }));
+    if (action === "switch-tax")
+        return printJson(await restPost("/brain/browser-switch-tax", { since: todayStart }));
+    if (action === "ai" || action === "ai-effectiveness")
+        return printJson(await restPost("/brain/browser-ai-effectiveness", { since: weekAgo }));
+    if (action === "optimal-hours")
+        return printJson(await restPost("/brain/browser-optimal-hours", { since: weekAgo }));
+    if (action === "feedback")
+        return printJson(await restGet("/brain/feedback"));
+    if (action === "llm")
+        return printJson(await restPost("/brain/browser-llm", { since: weekAgo }));
+    printError(`unknown browser action: ${action}. Use: install, status, focus, content, domains, research, learning, procrastination, deep-reading, video-roi, email, tab-load, weekday, night-owl, copypaste, post-meeting, switch-tax, ai, optimal-hours, feedback, llm`);
+}
+async function cmdBrowserInstall() {
+    const { execSync } = await import("child_process");
+    const path = await import("path");
+    const fs = await import("fs");
+    const extDir = path.resolve(__dirname, "..", "..", "extensions", "browser");
+    if (!fs.existsSync(path.join(extDir, "package.json"))) {
+        printError(`Browser extension not found at ${extDir}. Run: git submodule update --init`);
+        return;
+    }
+    // Build all browser targets
+    print(`${BOLD}Building NeuroSkill browser extensions...${RESET}`);
+    try {
+        execSync("npm install", { cwd: extDir, stdio: "ignore" });
+    }
+    catch (e) {
+        printError(`npm install failed: ${e.message ?? e}`);
+        return;
+    }
+    // ── Chrome / Chromium ───────────────────────────────────────────────────
+    const chromePaths = [
+        // macOS
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Arc.app/Contents/MacOS/Arc",
+        // Linux
+        "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium", "/usr/bin/chromium-browser",
+        "/usr/bin/brave-browser",
+        "/usr/bin/microsoft-edge",
+        // Windows
+        `${process.env.PROGRAMFILES}\\Google\\Chrome\\Application\\chrome.exe`,
+        `${process.env["PROGRAMFILES(X86)"]}\\Google\\Chrome\\Application\\chrome.exe`,
+        `${process.env.LOCALAPPDATA}\\Google\\Chrome\\Application\\chrome.exe`,
+        `${process.env.PROGRAMFILES}\\BraveSoftware\\Brave-Browser\\Application\\brave.exe`,
+    ].filter(Boolean);
+    let chromeFound = false;
+    for (const p of chromePaths) {
+        if (fs.existsSync(p)) {
+            chromeFound = true;
+            break;
+        }
+    }
+    if (chromeFound) {
+        try {
+            execSync("BROWSER_TARGET=chrome node build/build.mjs", { cwd: extDir, stdio: "ignore" });
+            const distDir = path.join(extDir, "dist", "chrome");
+            // macOS: install via managed preferences (ExtensionInstallForcelist)
+            if (process.platform === "darwin") {
+                // Chrome supports loading unpacked extensions via --load-extension flag at launch,
+                // but for persistent install we write to the external_extensions directory.
+                const extJsonDir = path.join(process.env.HOME || "~", "Library", "Application Support", "Google", "Chrome", "External Extensions");
+                fs.mkdirSync(extJsonDir, { recursive: true });
+                // Write external extension JSON pointing to the unpacked dist
+                const extJson = { external_crx: "", external_version: "0.1.0", path: distDir };
+                fs.writeFileSync(path.join(extJsonDir, "neuroskill-browser.json"), JSON.stringify(extJson, null, 2));
+            }
+            print(`${BOLD}✓${RESET} Chrome extension built at ${distDir}`);
+            print(`  Load in Chrome: chrome://extensions → Enable Developer Mode → Load Unpacked → select ${distDir}`);
+        }
+        catch (e) {
+            printError(`Chrome build failed: ${e.message ?? e}`);
+        }
+    }
+    // ── Firefox ─────────────────────────────────────────────────────────────
+    const firefoxPaths = [
+        "/Applications/Firefox.app/Contents/MacOS/firefox",
+        "/usr/bin/firefox", "/usr/bin/firefox-esr",
+        "/snap/bin/firefox",
+        `${process.env.PROGRAMFILES}\\Mozilla Firefox\\firefox.exe`,
+    ].filter(Boolean);
+    let firefoxFound = false;
+    for (const p of firefoxPaths) {
+        if (fs.existsSync(p)) {
+            firefoxFound = true;
+            break;
+        }
+    }
+    if (firefoxFound) {
+        try {
+            execSync("BROWSER_TARGET=firefox node build/build.mjs", { cwd: extDir, stdio: "ignore" });
+            const distDir = path.join(extDir, "dist", "firefox");
+            // Firefox supports loading temporary add-ons via about:debugging
+            // or permanently via profile extensions directory
+            if (process.platform === "darwin") {
+                const profilesDir = path.join(process.env.HOME || "~", "Library", "Application Support", "Firefox", "Profiles");
+                if (fs.existsSync(profilesDir)) {
+                    const profiles = fs.readdirSync(profilesDir).filter((d) => d.endsWith(".default-release") || d.endsWith(".default"));
+                    for (const profile of profiles) {
+                        const extDir2 = path.join(profilesDir, profile, "extensions");
+                        fs.mkdirSync(extDir2, { recursive: true });
+                        // Write a pointer file (extension ID → path) for Firefox to load
+                        fs.writeFileSync(path.join(extDir2, "neuroskill@neuroskill.com"), distDir);
+                    }
+                }
+            }
+            print(`${BOLD}✓${RESET} Firefox extension built at ${distDir}`);
+            print(`  Load in Firefox: about:debugging → This Firefox → Load Temporary Add-on → select ${path.join(distDir, "manifest.json")}`);
+        }
+        catch (e) {
+            printError(`Firefox build failed: ${e.message ?? e}`);
+        }
+    }
+    // ── Safari ──────────────────────────────────────────────────────────────
+    if (process.platform === "darwin") {
+        try {
+            execSync("BROWSER_TARGET=safari node build/build.mjs", { cwd: extDir, stdio: "ignore" });
+            const distDir = path.join(extDir, "dist", "safari");
+            print(`${BOLD}✓${RESET} Safari extension built at ${distDir}`);
+            print(`  Safari requires an Xcode wrapper app. Use xcrun safari-web-extension-converter ${distDir} to generate the Xcode project.`);
+        }
+        catch (e) {
+            printError(`Safari build failed: ${e.message ?? e}`);
+        }
+    }
+    if (!chromeFound && !firefoxFound && process.platform !== "darwin") {
+        printError("No supported browser found. Install Chrome or Firefox first.");
     }
 }
 // ── EXG Models ───────────────────────────────────────────────────────────────
@@ -6130,10 +6320,13 @@ async function cmdLlm(args) {
                 return new Promise((resolve, reject) => {
                     let text = "";
                     let sid = sessionId ?? 0;
-                    const timer = setTimeout(() => {
+                    const prep = new PrepLine();
+                    const expire = () => {
+                        prep.clear();
                         ws.off("message", handler);
                         reject(new Error("llm_chat timeout"));
-                    }, timeoutMs);
+                    };
+                    let timer = setTimeout(expire, timeoutMs);
                     const handler = (raw) => {
                         let data;
                         try {
@@ -6150,7 +6343,15 @@ async function cmdLlm(args) {
                                 if (data.session_id)
                                     sid = data.session_id;
                                 break;
+                            case "prep":
+                                // The app is downloading / loading the model first: show it,
+                                // and give the wait its own time.
+                                prep.show(data);
+                                clearTimeout(timer);
+                                timer = setTimeout(expire, timeoutMs);
+                                break;
                             case "delta":
+                                prep.clear();
                                 process.stdout.write(data.text ?? "");
                                 text += data.text ?? "";
                                 break;
@@ -6169,6 +6370,7 @@ async function cmdLlm(args) {
                                 });
                                 break;
                             case "error":
+                                prep.clear();
                                 clearTimeout(timer);
                                 ws.off("message", handler);
                                 reject(new Error(data.error ?? "llm_chat error"));
@@ -6887,6 +7089,9 @@ async function main() {
             case "vscode":
                 await cmdVscodeInstall();
                 break;
+            case "browser":
+                await cmdBrowser(args);
+                break;
             case "raw":
                 if (!args.rawJson)
                     printError("usage: neuroskill raw '{\"command\":\"status\"}'");
@@ -6925,3 +7130,49 @@ function shutdown(code = 0) {
 }
 globalTimer = setTimeout(() => printError("global timeout (10 min)"), 600_000);
 main().catch((e) => printError(e.message));
+/**
+ * One line on stderr, rewritten in place, for what the app does before a
+ * chat answers: "Downloading Qwen3.5-0.8B — 41% (247/594 MB, about 7 s left)",
+ * then "Loading Qwen3.5-0.8B… 2 s". Time left comes from the download rate.
+ */
+class PrepLine {
+    samples = [];
+    shown = false;
+    show(p) {
+        let line;
+        if (p.phase === "download") {
+            const done = p.done_mb ?? 0;
+            const total = p.total_mb ?? 0;
+            const now = Date.now();
+            this.samples.push({ t: now, mb: done });
+            while (this.samples.length > 2 && now - this.samples[0].t > 10_000)
+                this.samples.shift();
+            const first = this.samples[0];
+            const rate = this.samples.length > 1 ? (done - first.mb) / ((now - first.t) / 1000) : 0;
+            const left = rate > 0.01 ? `, about ${formatWait((total - done) / rate)} left` : "";
+            line = `Downloading ${p.model} — ${Math.round((p.progress ?? 0) * 100)}% (${done}/${total} MB${left})`;
+        }
+        else if (p.phase === "loading") {
+            line = `Loading ${p.model}… ${p.elapsed_secs ?? 0} s`;
+        }
+        else
+            return;
+        if (process.stderr.isTTY)
+            process.stderr.write(`\r\x1b[2K${DIM}${line}${RESET}`);
+        else if (!this.shown || p.phase === "loading")
+            process.stderr.write(line + "\n");
+        this.shown = true;
+    }
+    clear() {
+        if (this.shown && process.stderr.isTTY)
+            process.stderr.write("\r\x1b[2K");
+        this.shown = false;
+    }
+}
+function formatWait(secs) {
+    const s = Math.max(1, Math.round(secs));
+    if (s < 60)
+        return `${s} s`;
+    const m = Math.round(s / 60);
+    return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}

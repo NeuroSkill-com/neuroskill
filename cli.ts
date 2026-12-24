@@ -221,7 +221,7 @@ const CLI_VERSION = "0.1.1";
 import { Bonjour } from "bonjour-service";
 import { execSync } from "child_process";
 import { readFileSync } from "fs";
-import { join } from "path";
+import { join, resolve } from "path";
 import { homedir } from "os";
 import WebSocket from "ws";
 
@@ -234,18 +234,27 @@ const DAEMON_PORT = 18444;
 let daemonToken = "";
 
 /**
- * Load the daemon bearer token from ~/.config/skill/daemon/auth.token.
- * Returns empty string if the file doesn't exist.
+ * Where the NeuroSkill app writes its bearer token — the app's own rules
+ * (skill-daemon-common `paths::token_path`): `SKILL_DAEMON_CONFIG_ROOT` if set,
+ * else `<config dir>/skill/daemon` (XDG_CONFIG_HOME counts on Linux only).
  */
+function daemonTokenPath(): string {
+  const root = process.env.SKILL_DAEMON_CONFIG_ROOT;
+  if (root) return join(root, "auth.token");
+  const configDir =
+    process.platform === "darwin"
+      ? join(homedir(), "Library", "Application Support")
+      : process.platform === "win32"
+        ? process.env.APPDATA || join(homedir(), "AppData", "Roaming")
+        : process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  return join(configDir, "skill", "daemon", "auth.token");
+}
+
+/** The app's token, or "" while it has not written one. */
 function loadDaemonToken(): string {
   if (daemonToken) return daemonToken;
   try {
-    const configDir = process.env.XDG_CONFIG_HOME
-      || (process.platform === "win32"
-        ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"))
-        : join(homedir(), process.platform === "darwin" ? "Library/Application Support" : ".config"));
-    const tokenPath = join(configDir, "skill", "daemon", "auth.token");
-    daemonToken = readFileSync(tokenPath, "utf8").trim();
+    daemonToken = readFileSync(daemonTokenPath(), "utf8").trim();
   } catch {
     daemonToken = "";
   }
@@ -857,6 +866,8 @@ interface Args {
   calAutoStart?: boolean;
   /** Generic pagination limit for subcommands that support it (e.g. hooks log). */
   limit?: number;
+  /** `brain file`: how many days back (default 7). */
+  days?: number;
   /** Generic pagination offset for subcommands that support it (e.g. hooks log). */
   offset?: number;
   /** Hook keywords (comma-separated) for `hooks add` / `hooks update --keywords`. */
@@ -1004,7 +1015,7 @@ function parseArgs(): Args {
     "--start", "--end", "--a-start", "--a-end", "--b-start", "--b-end",
     "--k", "--k-text", "--k-eeg", "--k-labels", "--reach", "--ef",
     "--mode", "--profile", "--seconds", "--poll",
-    "--limit", "--offset",
+    "--limit", "--offset", "--days",
     "--context", "--at", "--voice",
     "--system", "--max-tokens", "--temperature", "--image", "--mmproj",
     "--keywords", "--scenario", "--command", "--threshold", "--recent", "--hook-text",
@@ -1044,6 +1055,7 @@ function parseArgs(): Args {
     else if (a === "--seconds")  { args.seconds = nextInt("--seconds"); }
     else if (a === "--poll")     { args.poll    = nextInt("--poll");    }
     else if (a === "--limit")    { args.limit   = nextInt("--limit");   }
+    else if (a === "--days")     { args.days    = nextInt("--days");    }
     else if (a === "--offset")   { args.offset  = nextInt("--offset");  }
     else if (a === "--at")          { args.at          = nextInt("--at");          }
     else if (a === "--max-tokens")  { args.maxTokens   = nextInt("--max-tokens");   }
@@ -1275,6 +1287,9 @@ function parseArgs(): Args {
     }
     else if (args.command === "brain" && !args.subAction) {
       args.subAction = a.toLowerCase();
+    }
+    else if (args.command === "brain" && args.subAction === "file" && !args.text) {
+      args.text = a; // the file (kept as typed: paths are case-sensitive)
     }
     else if (args.command === "models" && !args.subAction) {
       args.subAction = a.toLowerCase();
@@ -5191,11 +5206,7 @@ async function cmdHooks(args: Args): Promise<void> {
  * and guides the user through TOTP setup if needed.
  */
 async function cmdConnect(): Promise<void> {
-  const configDir = process.env.XDG_CONFIG_HOME
-    || (process.platform === "win32"
-      ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"))
-      : join(homedir(), process.platform === "darwin" ? "Library/Application Support" : ".config"));
-  const tokenPath = join(configDir, "skill", "daemon", "auth.token");
+  const tokenPath = daemonTokenPath();
 
   // 1. Check local daemon
   const token = loadDaemonToken();
@@ -5695,8 +5706,14 @@ async function cmdBrain(args: Args): Promise<void> {
   if (action === "terminal-impact") return printJson(await restPost("/brain/terminal-impact", { since: todayStart }));
   if (action === "context-cost")    return printJson(await restPost("/brain/context-cost", { since: todayStart }));
   if (action === "dev-loops")       return printJson(await restPost("/brain/dev-loops", { windowSecs: 3600 }));
+  // One file: time, edits, EEG focus there beside your average, per day, AI use.
+  if (action === "file") {
+    if (!args.text) return printError("usage: brain file <path> [--days N]");
+    const days = args.days && args.days > 0 ? args.days : 7;
+    return printJson(await restPost("/brain/file-stats", { path: resolve(process.cwd(), args.text), since: now - days * 86400 }));
+  }
 
-  printError(`unknown brain action: ${action}. Use: flow, load, load-files, recovery, optimal, fatigue, struggle, report, breaks, streak, task, stuck, interruptions, correlation, terminal-impact, context-cost, dev-loops`);
+  printError(`unknown brain action: ${action}. Use: flow, load, load-files, recovery, optimal, fatigue, struggle, report, breaks, streak, task, stuck, interruptions, correlation, file <path> [--days N], terminal-impact, context-cost, dev-loops`);
 }
 
 // ── Terminal Integration ─────────────────────────────────────────────────────
@@ -6478,10 +6495,13 @@ async function cmdLlm(args: Args): Promise<void> {
         return new Promise((resolve, reject) => {
           let text = "";
           let sid = sessionId ?? 0;
-          const timer = setTimeout(() => {
+          const prep = new PrepLine();
+          const expire = () => {
+            prep.clear();
             ws.off("message", handler);
             reject(new Error("llm_chat timeout"));
-          }, timeoutMs);
+          };
+          let timer = setTimeout(expire, timeoutMs);
 
           const handler = (raw: any) => {
             let data: any;
@@ -6493,7 +6513,15 @@ async function cmdLlm(args: Args): Promise<void> {
                 // Server sends session_id for chat persistence
                 if (data.session_id) sid = data.session_id;
                 break;
+              case "prep":
+                // The app is downloading / loading the model first: show it,
+                // and give the wait its own time.
+                prep.show(data);
+                clearTimeout(timer);
+                timer = setTimeout(expire, timeoutMs);
+                break;
               case "delta":
+                prep.clear();
                 process.stdout.write(data.text ?? "");
                 text += data.text ?? "";
                 break;
@@ -6511,6 +6539,7 @@ async function cmdLlm(args: Args): Promise<void> {
                 });
                 break;
               case "error":
+                prep.clear();
                 clearTimeout(timer);
                 ws.off("message", handler);
                 reject(new Error(data.error ?? "llm_chat error"));
@@ -7259,3 +7288,46 @@ function shutdown(code = 0): void {
 
 globalTimer = setTimeout(() => printError("global timeout (10 min)"), 600_000);
 main().catch((e: any) => printError(e.message));
+
+
+/**
+ * One line on stderr, rewritten in place, for what the app does before a
+ * chat answers: "Downloading Qwen3.5-0.8B — 41% (247/594 MB, about 7 s left)",
+ * then "Loading Qwen3.5-0.8B… 2 s". Time left comes from the download rate.
+ */
+class PrepLine {
+  private samples: { t: number; mb: number }[] = [];
+  private shown = false;
+
+  show(p: { phase?: string; model?: string; progress?: number; done_mb?: number; total_mb?: number; elapsed_secs?: number }): void {
+    let line: string;
+    if (p.phase === "download") {
+      const done = p.done_mb ?? 0;
+      const total = p.total_mb ?? 0;
+      const now = Date.now();
+      this.samples.push({ t: now, mb: done });
+      while (this.samples.length > 2 && now - this.samples[0].t > 10_000) this.samples.shift();
+      const first = this.samples[0];
+      const rate = this.samples.length > 1 ? (done - first.mb) / ((now - first.t) / 1000) : 0;
+      const left = rate > 0.01 ? `, about ${formatWait((total - done) / rate)} left` : "";
+      line = `Downloading ${p.model} — ${Math.round((p.progress ?? 0) * 100)}% (${done}/${total} MB${left})`;
+    } else if (p.phase === "loading") {
+      line = `Loading ${p.model}… ${p.elapsed_secs ?? 0} s`;
+    } else return;
+    if (process.stderr.isTTY) process.stderr.write(`\r\x1b[2K${DIM}${line}${RESET}`);
+    else if (!this.shown || p.phase === "loading") process.stderr.write(line + "\n");
+    this.shown = true;
+  }
+
+  clear(): void {
+    if (this.shown && process.stderr.isTTY) process.stderr.write("\r\x1b[2K");
+    this.shown = false;
+  }
+}
+
+function formatWait(secs: number): string {
+  const s = Math.max(1, Math.round(secs));
+  if (s < 60) return `${s} s`;
+  const m = Math.round(s / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
